@@ -85,7 +85,7 @@ def idol_real(
     Parameter.Model3D(description="Gaussian splat PLY.")
 ]:
     """
-    Generate one 3D Gaussian asset from an image with Idol on Blackwell.
+    Generate a 3D Gaussian splat from an image with Idol.
     """
     if len(images) != 1:
         raise ValueError("Idol requires exactly one input image")
