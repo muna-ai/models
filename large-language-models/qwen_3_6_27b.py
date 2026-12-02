@@ -24,10 +24,7 @@
 from __future__ import annotations
 from accelerate import init_empty_weights
 from muna import compile, BatchConfig, Sandbox
-from muna.beta import (
-    Annotations, KVRoutingMetadata, SpeculativeDecodingConfig,
-    TorchToSGLangInferenceMetadata
-)
+from muna.beta import Annotations, KVRoutingMetadata, TorchToSGLangInferenceMetadata
 from muna.beta.openai import (
     ChatCompletion, ChatCompletionChunk, ChoiceDeltaToolCall,
     DeltaMessage, Message, StreamChoice
@@ -38,7 +35,6 @@ from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from time import time
 from tokenizers.decoders import DecodeStream
-from torch.nn import Module
 from transformers import AutoConfig, AutoTokenizer, Qwen3_5ForCausalLM
 from transformers.generation import ContinuousBatchingConfig, GenerationConfig
 from transformers.generation.continuous_batching import RequestStatus
@@ -59,20 +55,6 @@ with init_empty_weights():
         attn_implementation="eager",
     )
 
-# The compiler stages the pinned BF16 drafter; it only needs a module with
-# its config here, so compiling does not instantiate drafter weights or
-# execute checkpoint remote code. The target supplies embedding/output head.
-DRAFT_CHECKPOINT = "z-lab/Qwen3.6-27B-DFlash"
-DRAFT_REVISION = "0919688658996800f86b895034249700e9481106"
-draft_config = AutoConfig.from_pretrained(DRAFT_CHECKPOINT, revision=DRAFT_REVISION)
-
-class DFlashDraftStub(Module):
-    def __init__(self, config):
-        super().__init__()
-        self.config = config
-
-draft_model = DFlashDraftStub(draft_config)
-
 THINK_OPEN = tokenizer.convert_tokens_to_ids("<think>")
 THINK_CLOSE = tokenizer.convert_tokens_to_ids("</think>")
 STOP_TOKENS = [
@@ -82,11 +64,12 @@ STOP_TOKENS = [
 
 # Default to non-thinking and the model card's instruct sampling settings:
 # https://huggingface.co/Qwen/Qwen3.6-27B-FP8#best-practices
-# Use a 128K context and allow 32K output tokens, including any opted-in reasoning.
+# Use a 64K context and allow 32K output tokens, including any opted-in reasoning.
 # Native sampling matches min_p=0 and repetition_penalty=1, but the recommended
 # non-thinking presence_penalty=1.5 is currently unsupported by this engine.
 # For opted-in thinking, use temperature=1.0 (0.6 for precise coding), top_p=0.95.
-MAX_TOTAL_TOKENS = 131_072
+MAX_TOTAL_TOKENS = 65_536
+MAX_RUNNING_REQUESTS = 16
 MAX_OUTPUT_TOKENS = 32_768
 
 # Create the continuous batching manager
@@ -131,7 +114,8 @@ def _tokenize(
     return tokenizer.encode(text, add_special_tokens=False)
 
 @compile(
-    targets=["x86_64-unknown-linux-gnu"],   # Linux x64 + CUDA only
+    tag="@qwen/qwen3.6-27b-fp8",
+    access="public",
     sandbox=Sandbox()
         .pip_install("torch==2.13.0", "torchvision", index_url="https://download.pytorch.org/whl/cpu")
         .pip_install("accelerate", "transformers==5.15.0", "tokenizers==0.22.2")
@@ -146,13 +130,7 @@ def _tokenize(
             model=model,
             compute_architecture="sm_90",   # Hopper, FP8, one GPU
             tensor_parallelism=1,
-            # Native block width includes the anchor: 15 proposals + 1.
-            # Remove this config to compile plain decoding instead.
-            speculative_decoding=SpeculativeDecodingConfig(
-                draft_model=draft_model,
-                num_draft_tokens=16,
-            ),
-            max_running_requests=4,
+            max_running_requests=MAX_RUNNING_REQUESTS,
             max_total_tokens=MAX_TOTAL_TOKENS
         ),
         KVRoutingMetadata(tokenize=_tokenize)
@@ -198,7 +176,7 @@ def qwen_3_6_27b(
     ]=None,
 ) -> Iterator[ChatCompletionChunk]:
     """
-    Stream Qwen 3.6 27B FP8 chat completions with DFlash and thinking opt-in.
+    Create chat completions with Qwen 3.6 27B (FP8).
     """
     # Submit the request to the shared batching manager
     input_ids = _tokenize(messages, tools, reasoning_effort)

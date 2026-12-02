@@ -31,10 +31,7 @@ from __future__ import annotations
 from accelerate import init_empty_weights
 from json import dumps
 from muna import compile, BatchConfig, Sandbox
-from muna.beta import (
-    Annotations, KVRoutingMetadata, SpeculativeDecodingConfig,
-    TorchToSGLangInferenceMetadata
-)
+from muna.beta import Annotations, KVRoutingMetadata, TorchToSGLangInferenceMetadata
 from muna.beta.openai import (
     ChatCompletion, ChatCompletionChunk, ChoiceDeltaToolCall,
     DeltaMessage, Message, StreamChoice
@@ -44,8 +41,7 @@ from sglang.srt.entrypoints.openai.protocol import Tool
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from time import time
 from tokenizers.decoders import DecodeStream
-from torch.nn import Module
-from transformers import AutoConfig, AutoTokenizer, Phi3ForCausalLM, PretrainedConfig
+from transformers import AutoConfig, AutoTokenizer, Phi3ForCausalLM
 from transformers.generation import ContinuousBatchingConfig, GenerationConfig
 from transformers.generation.continuous_batching import RequestStatus
 from typing import Annotated, Iterator
@@ -61,25 +57,6 @@ with init_empty_weights():
         attn_implementation="eager",
     )
 
-# Load the DSpark draft model config.
-# The checkpoint is in the speculators format (no root `model_type`), so
-# `AutoConfig` rejects it; a plain `PretrainedConfig` keeps every field, and
-# `name_or_path` records the repository the compiler stages the drafter from.
-# Transformers has no `DSparkDraftModel` class, so the drafter is not
-# instantiated here. The compiler only needs a module carrying the config.
-DRAFT_CHECKPOINT = "rasyosef/Phi-4-mini-instruct-DSpark"
-draft_config = PretrainedConfig.from_pretrained(
-    DRAFT_CHECKPOINT,
-    name_or_path=DRAFT_CHECKPOINT
-)
-
-class DSparkDraftStub(Module):
-    def __init__(self, config):
-        super().__init__()
-        self.config = config
-
-draft_model = DSparkDraftStub(draft_config)
-
 # Resolve the stop tokens. A reply ends with `<|end|>`; `<|endoftext|>` is the
 # generation config's second end-of-sequence token. A tool-call reply is
 # `<|tool_call|>[...]<|/tool_call|><|end|>`, so its closing marker reaches the
@@ -93,8 +70,8 @@ STOP_TOKENS = [END_TOKEN, END_OF_TEXT_TOKEN]
 TOOL_SYSTEM_PROMPT = "You are a helpful assistant with some tools."
 
 # Engine limits
-MAX_TOTAL_TOKENS = 16_384      # Per-request context (`max_position_embeddings`)
-NUM_DRAFT_TOKENS = 8           # DSpark block size; each step verifies the anchor + 8 drafts
+MAX_TOTAL_TOKENS = 16_384      # Per-request context cap
+MAX_RUNNING_REQUESTS = 32
 
 # Create the continuous batching manager
 generation_config = GenerationConfig(
@@ -149,29 +126,9 @@ def _tokenize(
     # Tokenize
     return tokenizer.encode(text, add_special_tokens=False)
 
-def _render_message(message: Message) -> dict:
-    """
-    Convert an OpenAI message into the `role` + `content` pair the chat template renders.
-    """
-    # Convert `developer` prompt into `system` prompt
-    role = "system" if message["role"] == "developer" else message["role"]
-    content = message["content"] or ""
-    tool_calls = message.get("tool_calls")
-    if tool_calls:
-        rendered = ", ".join([_render_tool_call(call) for call in tool_calls])
-        content = content + "<|tool_call|>[" + rendered + "]<|/tool_call|>"
-    return { "role": role, "content": content }
-
-def _render_tool_call(call: dict) -> str:
-    """
-    Render an OpenAI tool call the way Phi-4-mini emits it.
-    """
-    # `arguments` is already a JSON string, so it is spliced in verbatim
-    function = call["function"]
-    return '{"name": ' + dumps(function["name"]) + ', "arguments": ' + function["arguments"] + "}"
-
 @compile(
-    targets=["x86_64-unknown-linux-gnu"],   # Linux x64 + CUDA only
+    tag="@microsoft/phi-4-mini-instruct",
+    access="public",
     sandbox=Sandbox()
         .pip_install("torch==2.13.0", index_url="https://download.pytorch.org/whl/cpu")
         .pip_install("accelerate", "transformers==5.15.0", "tokenizers==0.22.2")
@@ -189,11 +146,7 @@ def _render_tool_call(call: dict) -> str:
             model=model,
             compute_architecture="sm_90",   # Compile for Hopper
             tensor_parallelism=1,           # Run on 1xH100
-            speculative_decoding=SpeculativeDecodingConfig(
-                draft_model=draft_model,
-                num_draft_tokens=NUM_DRAFT_TOKENS,
-            ),
-            max_running_requests=64,        # DSpark batch cap
+            max_running_requests=MAX_RUNNING_REQUESTS,
             max_total_tokens=MAX_TOTAL_TOKENS
         ),
         KVRoutingMetadata(tokenize=_tokenize)
@@ -231,19 +184,18 @@ def phi_4_mini(
     ]=None,
 ) -> Iterator[ChatCompletionChunk]:
     """
-    Stream chat completions from Phi-4-mini-instruct.
+    Create chat completions with Phi-4-mini-instruct.
     """
     # Submit the request to the shared batching manager
     input_ids = _tokenize(messages, tools)
     # Check input token count
-    # Speculative steps verify `NUM_DRAFT_TOKENS + 1` rows, so they need
-    # `NUM_DRAFT_TOKENS` slots of slack past the last committed token, the same
-    # rule the scheduler applies at admission.
-    if len(input_ids) + NUM_DRAFT_TOKENS >= MAX_TOTAL_TOKENS:
+    if len(input_ids) >= MAX_TOTAL_TOKENS:
         raise ValueError(
             f"The input ({len(input_ids)} tokens) is longer than the model's "
             f"context length ({MAX_TOTAL_TOKENS} tokens)."
         )
+    # Keep the reply inside the configured per-request context.
+    max_output_tokens = min(max_output_tokens, MAX_TOTAL_TOKENS - len(input_ids))
     completion_id = f"chatcmpl-{uuid4()}"
     created = int(time())
     prompt_tokens = len(input_ids)
@@ -336,6 +288,27 @@ def phi_4_mini(
         # Release the engine request so it stops holding KV and a batch slot.
         # Cancelling a request that already finished is a no-op.
         manager.cancel_request(request_id=completion_id)
+
+def _render_message(message: Message) -> dict:
+    """
+    Convert an OpenAI message into the `role` + `content` pair the chat template renders.
+    """
+    # Convert `developer` prompt into `system` prompt
+    role = "system" if message["role"] == "developer" else message["role"]
+    content = message["content"] or ""
+    tool_calls = message.get("tool_calls")
+    if tool_calls:
+        rendered = ", ".join([_render_tool_call(call) for call in tool_calls])
+        content = content + "<|tool_call|>[" + rendered + "]<|/tool_call|>"
+    return { "role": role, "content": content }
+
+def _render_tool_call(call: dict) -> str:
+    """
+    Render an OpenAI tool call the way Phi-4-mini emits it.
+    """
+    # `arguments` is already a JSON string, so it is spliced in verbatim
+    function = call["function"]
+    return '{"name": ' + dumps(function["name"]) + ', "arguments": ' + function["arguments"] + "}"
 
 def _tool_specs(tools: list[dict] | None) -> list[Tool]:
     """

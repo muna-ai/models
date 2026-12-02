@@ -30,11 +30,12 @@ with init_empty_weights(): # compilation only needs skeleton
 ENCODER_TOKENS = config.max_source_positions                # 1500
 DECODER_POSITIONS = config.max_target_positions             # 448
 MAX_TOTAL_TOKENS = ENCODER_TOKENS + DECODER_POSITIONS       # 1948
-MAX_RUNNING_REQUESTS = 64                                   # Concurrent 30 s windows (~312 MB of KV each)
+MAX_RUNNING_REQUESTS = 2                                    # Concurrent 30 s windows
 SAMPLE_RATE = processor.feature_extractor.sampling_rate     # 16 kHz
 
 @compile(
-    targets=["x86_64-unknown-linux-gnu"],   # Linux x64 + CUDA only
+    tag="@openai/whisper-large-v3",
+    access="public",
     sandbox=Sandbox()
         .pip_install("torch==2.13.0", index_url="https://download.pytorch.org/whl/cpu")
         .pip_install("accelerate", "numpy", "transformers==5.15.0")

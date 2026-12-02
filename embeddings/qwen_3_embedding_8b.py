@@ -44,9 +44,8 @@ with _empty_transformer_weights():
     model = SentenceTransformer("Qwen/Qwen3-Embedding-8B", device="meta")
 
 @compile(
-    tag="@qwen/qwen-3-embedding-8b",
+    tag="@qwen/qwen3-embedding-8b",
     access="public",
-    targets=["x86_64-unknown-linux-gnu"],   # Linux x64 + CUDA only
     sandbox=Sandbox()
         .pip_install("torch", index_url="https://download.pytorch.org/whl/cpu")
         .pip_install("accelerate", "sentence-transformers>=6")
@@ -62,7 +61,7 @@ with _empty_transformer_weights():
     ]
 )
 def qwen_3_embedding_8b(
-    texts: Annotated[list[str], Parameter.Generic(
+    texts: Annotated[list[str], Annotations.EmbeddingTexts(
         description="Input texts to embed.",
         batch=BatchConfig(mode="dynamic", capacity=64)
     )],

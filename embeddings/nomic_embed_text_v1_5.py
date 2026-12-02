@@ -9,16 +9,12 @@
 # ///
 
 from __future__ import annotations
-from accelerate import init_empty_weights
-from contextlib import contextmanager
 from muna import compile, BatchConfig, Parameter, Sandbox
 from muna.beta import Annotations, TorchToSGLangInferenceMetadata
 from muna.beta.openai import EmbeddingCreateResponse
 from numpy import ndarray
 from os import environ
 from sentence_transformers import SentenceTransformer
-from sentence_transformers.base.modules.transformer import Transformer
-from transformers import AutoModel
 from typing import Annotated, Literal
 
 # Load the model
@@ -26,7 +22,8 @@ model = SentenceTransformer("nomic-ai/nomic-embed-text-v1.5", device="meta")
 max_seq_length = model.max_seq_length
 
 @compile(
-    targets=["x86_64-unknown-linux-gnu"],   # Linux x64 + CUDA only
+    tag="@nomic-ai/nomic-embed-text-v1.5",
+    access="public",
     sandbox=Sandbox()
         .pip_install("torch", index_url="https://download.pytorch.org/whl/cpu")
         .pip_install("accelerate", "sentence-transformers>=6")
@@ -42,7 +39,7 @@ max_seq_length = model.max_seq_length
     ]
 )
 def nomic_embed_text_v1_5(
-    texts: Annotated[list[str], Parameter.Generic(
+    texts: Annotated[list[str], Annotations.EmbeddingTexts(
         description="Input texts to embed.",
         batch=BatchConfig(mode="continuous")
     )],
@@ -57,8 +54,14 @@ def nomic_embed_text_v1_5(
         max=768
     )] = 768
 ) -> tuple[
-    Annotated[ndarray, Parameter.Embedding(description="Embedding matrix.")],
-    Annotated[EmbeddingCreateResponse.Usage, Parameter.Generic(description="Token usage.")]
+    Annotated[
+        ndarray,
+        Parameter.Embedding(description="Embedding matrix.")
+    ],
+    Annotated[
+        EmbeddingCreateResponse.Usage,
+        Parameter.Generic(description="Token usage.")
+    ]
 ]:
     """
     Embed text using Nomic Embed Text v1.5.

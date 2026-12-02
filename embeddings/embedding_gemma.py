@@ -10,7 +10,7 @@
 
 from huggingface_hub import hf_hub_download
 from muna import compile, Parameter, Sandbox
-from muna.beta import OnnxRuntimeInferenceSessionMetadata
+from muna.beta import Annotations, OnnxRuntimeInferenceSessionMetadata
 from numpy import ndarray
 from onnx import load, save
 from onnx.external_data_helper import convert_model_from_external_data
@@ -59,13 +59,25 @@ tokenizer = AutoTokenizer.from_pretrained(model_id)
 @compile(
     sandbox=Sandbox().pip_install("huggingface_hub", "onnx", "onnxruntime", "transformers"),
     metadata=[
-        OnnxRuntimeInferenceSessionMetadata(session=model, model_path=model_path),
+        OnnxRuntimeInferenceSessionMetadata(
+            session=model,
+            model_path=model_path
+        ),
     ]
 )
 def embedding_gemma(
-    texts: Annotated[list[str], Parameter.Generic(description="Input texts to embed.")],
-    task: Annotated[TaskType, Parameter.Generic(description="Embedding task type.")]="document"
-) -> Annotated[ndarray, Parameter.Embedding(description="Embedding matrix with shape (N,768).")]:
+    texts: Annotated[
+        list[str],
+        Annotations.EmbeddingTexts(description="Input texts to embed.")
+    ],
+    task: Annotated[
+        TaskType,
+        Parameter.Generic(description="Embedding task type.")
+    ]="document"
+) -> Annotated[
+    ndarray,
+    Parameter.Embedding(description="Embedding matrix with shape (N,768).")
+]:
     """
     Embed text with EmbeddingGemma.
     """

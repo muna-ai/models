@@ -14,6 +14,7 @@
 from huggingface_hub import snapshot_download
 from muna import compile, Parameter, Sandbox
 from muna.beta import Annotations, OnnxRuntimeInferenceSessionMetadata
+from muna.beta.openai import EmbeddingCreateResponse
 from numpy import ndarray
 import onnx
 from onnx.external_data_helper import convert_model_to_external_data
@@ -53,7 +54,7 @@ session = InferenceSession(model_path)
 tokenizer = AutoTokenizer.from_pretrained(REPO_ID)
 
 @compile(
-    tag="@perplexity/pplx-embed-v1-0.6b",
+    tag="@perplexity-ai/pplx-embed-v1-0.6b",
     access="public",
     sandbox=Sandbox()
         .pip_install("torch", index_url="https://download.pytorch.org/whl/cpu")
@@ -69,7 +70,7 @@ tokenizer = AutoTokenizer.from_pretrained(REPO_ID)
 def pplx_embed_v1_0_6b(
     texts: Annotated[
         list[str],
-        Parameter.Generic(description="Input texts to embed.")
+        Annotations.EmbeddingTexts(description="Input texts to embed.")
     ],
     *,
     dimensions: Annotated[int, Annotations.EmbeddingDims(
@@ -77,13 +78,20 @@ def pplx_embed_v1_0_6b(
         min=32,
         max=1024
     )]=1024
-) -> Annotated[
-    ndarray,
-    Parameter.Embedding(description="Embedding matrix.")
+) -> tuple[
+    Annotated[
+        ndarray,
+        Parameter.Embedding(description="Normalized embedding matrix.")
+    ],
+    Annotated[
+        EmbeddingCreateResponse.Usage,
+        Parameter.Generic(description="Token usage.")
+    ]
 ]:
     """
     Embed text using Perplexity pplx-embed-v1-0.6B.
     """
+    # Tokenize
     encoded = tokenizer(
         texts,
         padding=True,
@@ -91,13 +99,22 @@ def pplx_embed_v1_0_6b(
         max_length=32768,
         return_tensors="np"
     )
+    # Embed
     embeddings = session.run(None, {
         "input_ids": encoded.data["input_ids"],
         "attention_mask": encoded.data["attention_mask"],
     })[1]
+    # Normalize
     embeddings = embeddings[:,:dimensions]
-    embeddings = normalize(from_numpy(embeddings), p=2, dim=1)
-    return embeddings.numpy()
+    embeddings = normalize(from_numpy(embeddings), p=2, dim=1).numpy()
+    # Count usage
+    prompt_tokens = int(encoded.data["attention_mask"].sum())
+    usage = EmbeddingCreateResponse.Usage(
+        prompt_tokens=prompt_tokens,
+        total_tokens=prompt_tokens
+    )
+    # Return
+    return embeddings, usage
 
 if __name__ == "__main__":
     queries = [

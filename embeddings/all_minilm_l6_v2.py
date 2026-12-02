@@ -4,7 +4,7 @@
 #
 
 from muna import compile, Parameter, Sandbox
-from muna.beta import OnnxRuntimeInferenceMetadata
+from muna.beta import Annotations, OnnxRuntimeInferenceMetadata
 from numpy import ndarray
 from torch import clamp, inference_mode, int64, ones, sum, Tensor
 from torch.export import Dim
@@ -53,7 +53,7 @@ _seq_len = Dim("seq_len", min=2, max=512)
 def all_minilm_l6_v2(
     texts: Annotated[
         list[str],
-        Parameter.Generic(description="Input texts to embed.")
+        Annotations.EmbeddingTexts(description="Input texts to embed.")
     ]
 ) -> Annotated[
     ndarray,
