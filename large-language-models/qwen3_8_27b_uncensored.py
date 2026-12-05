@@ -47,7 +47,7 @@ from typing import Annotated, Iterator, Literal
 from uuid import uuid4
 
 # Load the Qwen 3.8 text backbone
-CHECKPOINT = "RadixArk/Qwen3.8-27B-NVFP4"
+CHECKPOINT = "orcarouter/Qwen3.8-27B-Uncensored-NVFP4"
 config = AutoConfig.from_pretrained(CHECKPOINT)
 tokenizer = AutoTokenizer.from_pretrained(CHECKPOINT)
 text_config = config.text_config
@@ -61,7 +61,9 @@ with init_empty_weights():
 # Load the DFlash2 draft model config.
 # Transformers has no `DFlash2DraftModel` class and the checkpoint ships no
 # remote code, so the drafter cannot be instantiated here. The compiler only
-# needs a module carrying the config.
+# needs a module carrying the config. The drafter was trained against the base
+# Qwen 3.8 27B; the uncensored finetune keeps its architecture and tokenizer,
+# and on B200 it still accepts ~4.1 tokens per step on natural prompts.
 DRAFT_CHECKPOINT = "z-lab/Qwen3.8-27B-DFlash2"
 draft_config = AutoConfig.from_pretrained(DRAFT_CHECKPOINT)
 
@@ -73,10 +75,8 @@ class DFlash2DraftStub(Module):
 draft_model = DFlash2DraftStub(draft_config)
 
 # Load the processor
-# The NVFP4 checkpoint ships no image processor config, so take it from the base model
-PROCESSOR_CHECKPOINT = "Qwen/Qwen3.8-27B"
 processor = AutoProcessor.from_pretrained(
-    PROCESSOR_CHECKPOINT,
+    CHECKPOINT,
     tokenizer=tokenizer,
     chat_template=tokenizer.chat_template
 )
@@ -144,7 +144,8 @@ def _process(
     return processor(text=text, images=images)
 
 @compile(
-    targets=["x86_64-unknown-linux-gnu"],   # Linux x64 + CUDA only
+    tag="@orcarouter/qwen3.8-27b-uncensored-nvfp4",
+    access="public",
     sandbox=Sandbox()
         .pip_install("torch==2.13.0", "torchvision", index_url="https://download.pytorch.org/whl/cpu")
         .pip_install("accelerate", "transformers==5.15.0", "tokenizers==0.22.2")
@@ -169,7 +170,7 @@ def _process(
         KVRoutingMetadata(tokenize=_process)
     ]
 )
-def qwen_3_8_27b(
+def qwen_3_8_27b_uncensored(
     messages: Annotated[list[Message], Annotations.ChatMessages(
         description="Messages comprising the conversation so far.",
         context_length=MAX_TOTAL_TOKENS,
@@ -213,7 +214,7 @@ def qwen_3_8_27b(
     ] = None,
 ) -> Iterator[ChatCompletionChunk]:
     """
-    Stream chat completions from Qwen 3.8 27B (NVFP4).
+    Stream chat completions from Qwen 3.8 27B Uncensored (NVFP4 + FP8).
     """
     # Submit the request to the shared batching manager
     inputs = _process(messages, images, tools, reasoning_effort)

@@ -35,7 +35,6 @@ VISION_TOKENS_PER_IMAGE = (model.config.vision_config.image_size // model.config
 
 @compile(
     tag="@openai/clip-vit-large-patch14",
-    description="Embed images and text in CLIP ViT-L/14's shared 768-dimensional space.",
     access="public",
     sandbox=Sandbox()
         .pip_install("torch", index_url="https://download.pytorch.org/whl/cpu")

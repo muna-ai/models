@@ -23,9 +23,9 @@
 
 from __future__ import annotations
 from accelerate import init_empty_weights
-from muna import compile, BatchConfig, Parameter, Sandbox
+from muna import compile, BatchConfig, Sandbox
 from muna.beta import (
-    Annotations, KVRoutingMetadata, SpeculativeDecodingConfig,
+    Annotations, KVRoutingMetadata,
     TorchToSGLangInferenceMetadata
 )
 from muna.beta.openai import (
@@ -39,57 +39,77 @@ from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from time import time
 from tokenizers.decoders import DecodeStream
-from torch.nn import Module
-from transformers import AutoConfig, AutoProcessor, AutoTokenizer, BatchFeature, Qwen3_5ForCausalLM
+from torch import bfloat16
+from torch.nn import Embedding
+from transformers import (
+    BatchFeature, GenerationMixin, PreTrainedModel, PreTrainedTokenizerFast,
+    Qwen2VLImageProcessorFast, Qwen3VLProcessor, Qwen3VLVideoProcessor
+)
+from transformers.configuration_utils import PreTrainedConfig
+from transformers.dynamic_module_utils import get_class_from_dynamic_module
 from transformers.generation import ContinuousBatchingConfig, GenerationConfig
 from transformers.generation.continuous_batching import RequestStatus
 from typing import Annotated, Iterator, Literal
 from uuid import uuid4
 
-# Load the Qwen 3.8 text backbone
-CHECKPOINT = "orcarouter/Qwen3.8-27B-Uncensored-NVFP4"
-config = AutoConfig.from_pretrained(CHECKPOINT)
-tokenizer = AutoTokenizer.from_pretrained(CHECKPOINT)
-text_config = config.text_config
+# The checkpoint has no Transformers model implementation. This meta-only
+# carrier supplies the batching manager's config, device and dtype; the compiled
+# predictor executes NanoSGL's Qwen4 engine, including its vision tower.
+CHECKPOINT = "Qwen/Qwen4-35B-A3B-FP8"
+REVISION = "7e689cc8aa1658cac9c3186dacd502852f312385"
+
+class Qwen4TextConfig(PreTrainedConfig):
+    model_type = "qwen4_moe_text"
+
+class Qwen4ForCausalLM(PreTrainedModel, GenerationMixin):
+    config_class = Qwen4TextConfig
+    _supports_attention_backend = True
+
+    def __init__(self, config: Qwen4TextConfig):
+        super().__init__(config)
+        self.embed_tokens = Embedding(config.vocab_size, config.hidden_size, dtype=bfloat16)
+        self.post_init()
+
+config_dict, _ = PreTrainedConfig.get_config_dict(CHECKPOINT, revision=REVISION)
+text_config = Qwen4TextConfig.from_dict(config_dict["text_config"])
 text_config._name_or_path = CHECKPOINT
 with init_empty_weights():
-    model = Qwen3_5ForCausalLM._from_config(
-        text_config,
-        attn_implementation="eager",
-    )
+    model = Qwen4ForCausalLM(text_config)
 
-# Load the DFlash2 draft model config.
-# Transformers has no `DFlash2DraftModel` class and the checkpoint ships no
-# remote code, so the drafter cannot be instantiated here. The compiler only
-# needs a module carrying the config. The drafter was trained against the base
-# Qwen 3.8 27B; the uncensored finetune keeps its architecture and tokenizer,
-# and on B200 it still accepts ~4.1 tokens per step on natural prompts.
-DRAFT_CHECKPOINT = "z-lab/Qwen3.8-27B-DFlash2"
-draft_config = AutoConfig.from_pretrained(DRAFT_CHECKPOINT)
-
-class DFlash2DraftStub(Module):
-    def __init__(self, config):
-        super().__init__()
-        self.config = config
-
-draft_model = DFlash2DraftStub(draft_config)
-
-# Load the processor
-processor = AutoProcessor.from_pretrained(
+# Use the release's fast-tokenizer/Jinja compatibility path. The root tokenizer
+# uses Python segment encoding and cannot be embedded as tokenizer.json. The
+# compatibility template has the limitations documented in its own header.
+tokenizer = PreTrainedTokenizerFast.from_pretrained(
     CHECKPOINT,
+    subfolder="tokenizer-compat",
+    revision=REVISION
+)
+# Still-image packing is shared with Qwen3-VL: patch16, temporal2, merge2.
+# Match the engine's 4096 merged-token limit in both Python and compiled C++.
+image_processor = Qwen2VLImageProcessorFast.from_pretrained(
+    CHECKPOINT,
+    revision=REVISION,
+    size={ "shortest_edge": 65_536, "longest_edge": 4096 * 32 * 32 }
+)
+processor = Qwen3VLProcessor(
+    image_processor=image_processor,
     tokenizer=tokenizer,
+    # Required by the HF processor container; the public predictor takes still images only.
+    video_processor=Qwen3VLVideoProcessor(),
     chat_template=tokenizer.chat_template
 )
+# SGLang 0.5.19 predates Qwen4. Register the detector shipped with the pinned
+# release for Python authoring; dialect/ implements the same streaming grammar.
+FunctionCallParser.ToolCallParserEnum["qwen4"] = get_class_from_dynamic_module(
+    "qwen4_detector.Qwen4Detector",
+    CHECKPOINT,
+    revision=REVISION
+)
 
-# Resolve the reasoning marker tokens. The Qwen 3.8 template ends the
-# generation prompt inside an open `<think>` block when thinking is enabled.
 THINK_OPEN = tokenizer.convert_tokens_to_ids("<think>")
 THINK_CLOSE = tokenizer.convert_tokens_to_ids("</think>")
-STOP_TOKENS = [tokenizer.eos_token_id]
-
-# Engine limits
-MAX_TOTAL_TOKENS = 262_144
-NUM_DRAFT_TOKENS = 8            # DFlash2 block size
+STOP_TOKENS = [248046, 248044]
+MAX_TOTAL_TOKENS = 1_048_576
 
 # Create the continuous batching manager
 generation_config = GenerationConfig(
@@ -97,8 +117,9 @@ generation_config = GenerationConfig(
     eos_token_id=STOP_TOKENS,
     pad_token_id=tokenizer.pad_token_id,
     do_sample=True,
-    temperature=0.7,
-    top_k=50,
+    temperature=1.0,
+    top_p=0.95,
+    top_k=20,
 )
 batching_config = ContinuousBatchingConfig(
     per_request_processors=True,
@@ -118,22 +139,17 @@ def _process(
     tools: list[dict] | None = None,
     reasoning_effort: str | None = None
 ) -> BatchFeature:
-    # Convert `developer` prompt into `system` prompt
-    prompt = [
-        { "role": "system", "content": message["content"] }
-        if message["role"] == "developer" else message
-        for message in messages
-    ]
-    # Map the OpenAI reasoning effort onto the template's thinking controls
+    # The compatibility template accepts both developer and system messages.
+    # OpenAI has six effort levels; Qwen4 has off, low, high and xhigh.
     enable_thinking = reasoning_effort not in ("none", "minimal")
     template_effort = (
-        reasoning_effort
-        if reasoning_effort in ("low", "medium")
-        else "xhigh"
+        "off" if not enable_thinking else
+        "low" if reasoning_effort in ("low", "medium") else
+        "xhigh" if reasoning_effort == "xhigh" else "high"
     )
     # Render the prompt
     text = processor.apply_chat_template(
-        prompt,
+        messages,
         tools=tools,
         add_generation_prompt=True,
         tokenize=False,
@@ -144,7 +160,8 @@ def _process(
     return processor(text=text, images=images)
 
 @compile(
-    targets=["x86_64-unknown-linux-gnu"],   # Linux x64 + CUDA only
+    tag="qwen/qwen4-35b-a3b-fp8",
+    access="public",
     sandbox=Sandbox()
         .pip_install("torch==2.13.0", "torchvision", index_url="https://download.pytorch.org/whl/cpu")
         .pip_install("accelerate", "transformers==5.15.0", "tokenizers==0.22.2")
@@ -159,17 +176,13 @@ def _process(
             model=model,
             compute_architecture="sm_100",  # Blackwell
             tensor_parallelism=1,
-            speculative_decoding=SpeculativeDecodingConfig(
-                draft_model=draft_model,
-                num_draft_tokens=NUM_DRAFT_TOKENS,
-            ),
             max_running_requests=16,
             max_total_tokens=MAX_TOTAL_TOKENS
         ),
         KVRoutingMetadata(tokenize=_process)
     ]
 )
-def qwen_3_8_27b_uncensored(
+def qwen_4_35b_a3b(
     messages: Annotated[list[Message], Annotations.ChatMessages(
         description="Messages comprising the conversation so far.",
         context_length=MAX_TOTAL_TOKENS,
@@ -213,19 +226,18 @@ def qwen_3_8_27b_uncensored(
     ] = None,
 ) -> Iterator[ChatCompletionChunk]:
     """
-    Stream chat completions from Qwen 3.8 27B Uncensored (NVFP4 + FP8).
+    Create chat completions with Qwen4 35B A3B (FP8).
     """
     # Submit the request to the shared batching manager
     inputs = _process(messages, images, tools, reasoning_effort)
     input_ids = inputs.input_ids[0]
     # Check input token count
-    # Speculative steps need `NUM_DRAFT_TOKENS - 1` slots of slack past the
-    # last committed token, the same rule the scheduler applies at admission.
-    if len(input_ids) + NUM_DRAFT_TOKENS - 1 >= MAX_TOTAL_TOKENS:
+    if len(input_ids) >= MAX_TOTAL_TOKENS:
         raise ValueError(
             f"The input ({len(input_ids)} tokens) is longer than the model's "
             f"context length ({MAX_TOTAL_TOKENS} tokens)."
         )
+    max_output_tokens = min(max_output_tokens, MAX_TOTAL_TOKENS - len(input_ids))
     completion_id = f"chatcmpl-{uuid4()}"
     created = int(time())
     prompt_tokens = len(input_ids)
@@ -252,7 +264,7 @@ def qwen_3_8_27b_uncensored(
             stream_reasoning=True,
             force_reasoning=_starts_in_reasoning(input_ids)
         )
-        functions = FunctionCallParser(_tool_specs(tools), "qwen3_coder")
+        functions = FunctionCallParser(_tool_specs(tools), "qwen4")
         # Initialize decode state
         completion_tokens = 0
         reasoning_tokens = 0
@@ -392,7 +404,7 @@ def _chunk(
 
 def _starts_in_reasoning(input_ids: list[int]) -> bool:
     """
-    The Qwen3.8 template ends the generation prompt with `<think>\n` when
+    The Qwen4 compatibility template ends the generation prompt with `<think>\n` when
     thinking is enabled (trailing newline, so the *last* token is not the
     marker) and with a closed `<think>\n\n</think>\n\n` block when disabled.
     Scan back to the most recent marker instead of checking the final token.

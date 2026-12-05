@@ -60,6 +60,8 @@ pipe = _create_pipeline()
 pipe.register_to_config(_name_or_path=CHECKPOINT, _commit_hash=REVISION)
 
 @compile(
+    tag="@kandinskylab/kandinsky-imagesr-2.0",
+    access="public",
     sandbox=Sandbox()
         .pip_install("torch==2.11.0", index_url="https://download.pytorch.org/whl/cpu")
         .pip_install("diffusers==0.41.0", "transformers==5.20.0", "pillow", PUBLISHER_RUNTIME),
